@@ -1,7 +1,6 @@
 package com.butterflugel.mediaplayer;
 
-import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -9,6 +8,8 @@ import android.database.Cursor;
 import android.graphics.*;
 import android.graphics.drawable.*;
 import android.media.*;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.*;
 import android.provider.DocumentsContract;
@@ -21,6 +22,7 @@ import android.widget.*;
 import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.Consumer;
 
 public class MainActivity extends Activity implements TextureView.SurfaceTextureListener {
     private static final int OPEN_FILES = 1, OPEN_FOLDER = 2;
@@ -38,9 +40,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private int bg, surfaceColor, line, text, muted, accent, danger;
-    private boolean dark, prepared, playWhenReady, looping, muteOn, seeking, rendered, external, moved, flipX, flipY;
+    private boolean dark, prepared, playWhenReady, looping, muteOn, seeking, rendered, external, flipX, flipY;
     private int themeMode, index = -1, resumeAt, generation, rotation, level, speedAt;
-    private float scale = 1f, downX, downY, lastX, lastY;
+    private float scale = 1f, lastX, lastY;
     private SharedPreferences prefs;
     private ArrayAdapter<Item> adapter;
     private LinearLayout library, viewer, topBar, controls, transport;
@@ -53,14 +55,18 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private WebView svg;
     private TextView title, message, elapsed, total;
     private SeekBar seek;
-    private Icon playIcon, muteIcon;
+    private Icon playIcon, muteIcon, noArt;
+    private ImageView cover;
+    private LinearLayout imageBar;
+    private boolean seekBusy;
+    private int pendingSeek = -1, pendingMode;
     private MediaPlayer player;
     private AudioManager audio;
     private AudioFocusRequest focus;
 
     private final Runnable tick = new Runnable() {
         public void run() {
-            if (prepared && !seeking) showTime(player.getCurrentPosition(), true);
+            if (prepared && !seeking && !seekBusy) showTime(player.getCurrentPosition(), true);
             handler.postDelayed(this, 100);
         }
     };
@@ -110,7 +116,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             else if (action.equals("next")) step(1);
             else if (action.equals("prev")) step(-1);
             else if (action.startsWith("seek:") && prepared) {
-                seekTo((int) Long.parseLong(action.substring(5)));
+                seekTo((int) Long.parseLong(action.substring(5)), MediaPlayer.SEEK_CLOSEST);
                 publish();
             }
         };
@@ -206,7 +212,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 LinearLayout row = new LinearLayout(MainActivity.this);
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 row.setPadding(dp(8), dp(6), dp(8), dp(6));
-                row.addView(new Icon(MainActivity.this, item.kind(), accent), square(44));
+                row.addView(new Icon(MainActivity.this, item.kind(), tint(item)), square(44));
                 TextView name = label(item.name, 15, text);
                 name.setSingleLine();
                 name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
@@ -241,6 +247,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         video = new TextureView(this);
         video.setSurfaceTextureListener(this);
         image = new ImageView(this);
+        cover = new ImageView(this);
+        cover.setPadding(dp(24), dp(24), dp(24), dp(24));
+        noArt = new Icon(this, "audio", 0xFF9C6ADE);
+        noArt.size = 96;
         svg = new WebView(this);
         svg.getSettings().setBuiltInZoomControls(true);
         svg.getSettings().setDisplayZoomControls(false);
@@ -251,6 +261,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         message.setGravity(Gravity.CENTER);
         stage.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         stage.addView(image, new FrameLayout.LayoutParams(-1, -1));
+        stage.addView(cover, new FrameLayout.LayoutParams(-1, -1));
+        stage.addView(noArt, new FrameLayout.LayoutParams(-1, -1));
         stage.addView(svg, new FrameLayout.LayoutParams(-1, -1));
         stage.addView(message, new FrameLayout.LayoutParams(-1, -1));
         ScaleGestureDetector pinch = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -273,7 +285,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         stage.setOnTouchListener((v, e) -> {
             pinch.onTouchEvent(e);
             taps.onTouchEvent(e);
-            swipeOrPan(e);
+            pan(e);
             return true;
         });
         stage.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
@@ -296,12 +308,13 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar s, int value, boolean user) {
                 if (!user || !prepared) return;
-                seekTo(value);
+                seekTo(value, MediaPlayer.SEEK_CLOSEST_SYNC);
                 showTime(value, false);
             }
             public void onStartTrackingTouch(SeekBar s) { seeking = true; }
             public void onStopTrackingTouch(SeekBar s) {
                 seeking = false;
+                if (prepared) seekTo(s.getProgress(), MediaPlayer.SEEK_CLOSEST);
                 publish();
             }
         });
@@ -331,8 +344,11 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             applyVolume();
         });
         SeekBar volume = slider(100, level);
+        TextView percent = label(level + "%", 12, muted);
+        percent.setGravity(Gravity.CENTER);
         volume.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar s, int value, boolean user) {
+                percent.setText(value + "%");
                 if (!user) return;
                 level = value;
                 muteOn = false;
@@ -343,9 +359,15 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         });
         sound.addView(muteIcon, new LinearLayout.LayoutParams(dp(56), dp(44)));
         sound.addView(volume, weighted());
-        sound.addView(new View(this), new LinearLayout.LayoutParams(dp(56), 1));
+        sound.addView(percent, new LinearLayout.LayoutParams(dp(56), -2));
         transport.addView(sound);
         controls.addView(transport);
+        imageBar = new LinearLayout(this);
+        imageBar.setGravity(Gravity.CENTER);
+        imageBar.setPadding(0, dp(6), 0, dp(6));
+        imageBar.addView(icon("prev", v -> step(-1)), new LinearLayout.LayoutParams(0, dp(52), 1));
+        imageBar.addView(icon("next", v -> step(1)), new LinearLayout.LayoutParams(0, dp(52), 1));
+        controls.addView(imageBar);
         viewer.addView(controls);
         root.addView(viewer);
 
@@ -407,22 +429,11 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         video.setScaleY(signY());
     }
 
-    private void swipeOrPan(MotionEvent e) {
+    private void pan(MotionEvent e) {
         float x = e.getX(), y = e.getY();
-        int action = e.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) {
-            downX = lastX = x;
-            downY = lastY = y;
-            moved = false;
-        } else if (e.getPointerCount() > 1) {
-            moved = true;
-        } else if (action == MotionEvent.ACTION_MOVE && scale > 1f) {
-            if (Math.abs(x - lastX) < dp(80) && Math.abs(y - lastY) < dp(80)) {
-                clampPan(image.getTranslationX() + x - lastX, image.getTranslationY() + y - lastY);
-            }
-        } else if (action == MotionEvent.ACTION_UP && !moved && scale == 1f
-                && Math.abs(x - downX) > dp(80) && Math.abs(x - downX) > 2 * Math.abs(y - downY)) {
-            step(x < downX ? 1 : -1);
+        if (e.getActionMasked() == MotionEvent.ACTION_MOVE && e.getPointerCount() == 1 && scale > 1f
+                && Math.abs(x - lastX) < dp(80) && Math.abs(y - lastY) < dp(80)) {
+            clampPan(image.getTranslationX() + x - lastX, image.getTranslationY() + y - lastY);
         }
         lastX = x;
         lastY = y;
@@ -529,6 +540,11 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         svg.setVisibility(vector ? View.VISIBLE : View.GONE);
         video.setVisibility(item.is("video") ? View.VISIBLE : View.GONE);
         transport.setVisibility(picture ? View.GONE : View.VISIBLE);
+        imageBar.setVisibility(picture && items.size() > 1 ? View.VISIBLE : View.GONE);
+        cover.setImageDrawable(null);
+        cover.setVisibility(View.GONE);
+        noArt.setVisibility(item.is("audio") ? View.VISIBLE : View.GONE);
+        if (item.is("audio")) loadCover(item);
         if (picture) stopService(new Intent(this, PlaybackService.class));
         if (vector) loadSvg(item);
         else if (picture) loadImage(item);
@@ -591,7 +607,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     }
 
     private void prepare(Item item) {
-        if (item.is("audio")) message.setText("♫\n\n" + item.name);
         seek.setProgress(0);
         elapsed.setText("…");
         total.setText("");
@@ -608,14 +623,22 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             player.setOnInfoListener((p, what, extra) -> {
                 if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
                     rendered = true;
-                    message.setText(items.get(index).is("audio") ? message.getText() : "");
+                    message.setText("");
                 }
                 return false;
+            });
+            player.setOnSeekCompleteListener(p -> {
+                seekBusy = false;
+                if (pendingSeek >= 0) {
+                    int next = pendingSeek;
+                    pendingSeek = -1;
+                    seekTo(next, pendingMode);
+                }
             });
             player.setOnPreparedListener(p -> {
                 prepared = true;
                 seek.setMax(Math.max(1, p.getDuration()));
-                if (resumeAt > 0) seekTo(resumeAt);
+                if (resumeAt > 0) seekTo(resumeAt, MediaPlayer.SEEK_CLOSEST);
                 showTime(resumeAt, true);
                 transform();
                 if (playWhenReady) play();
@@ -631,19 +654,63 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 pause();
             });
             player.setOnErrorListener((p, what, extra) -> {
-                release();
-                message.setText("This format isn’t supported on this device");
+                fail("This format isn’t supported on this device");
                 return true;
             });
             player.prepareAsync();
         } catch (Exception e) {
-            release();
-            message.setText("This file can’t be opened");
+            fail("This file can’t be opened");
         }
     }
 
-    private void seekTo(int ms) {
-        player.seekTo(ms, MediaPlayer.SEEK_CLOSEST);
+    private void fail(String reason) {
+        release();
+        cover.setVisibility(View.GONE);
+        noArt.setVisibility(View.GONE);
+        message.setText(reason);
+    }
+
+    private void seekTo(int ms, int mode) {
+        if (seekBusy) {
+            pendingSeek = ms;
+            pendingMode = mode;
+            return;
+        }
+        seekBusy = true;
+        player.seekTo(ms, mode);
+    }
+
+    private void loadCover(Item item) {
+        final int wanted = generation;
+        io.execute(() -> {
+            Bitmap found = null;
+            MediaMetadataRetriever reader = new MediaMetadataRetriever();
+            try {
+                reader.setDataSource(this, item.uri);
+                byte[] art = reader.getEmbeddedPicture();
+                if (art != null) {
+                    BitmapFactory.Options o = new BitmapFactory.Options();
+                    o.inJustDecodeBounds = true;
+                    BitmapFactory.decodeByteArray(art, 0, art.length, o);
+                    o.inSampleSize = 1;
+                    while (Math.max(o.outWidth, o.outHeight) / o.inSampleSize > 2048) o.inSampleSize *= 2;
+                    o.inJustDecodeBounds = false;
+                    found = BitmapFactory.decodeByteArray(art, 0, art.length, o);
+                }
+            } catch (Exception | OutOfMemoryError ignored) {
+            } finally {
+                try {
+                    reader.release();
+                } catch (Exception ignored) {}
+            }
+            final Bitmap picture = found;
+            handler.post(() -> {
+                if (wanted != generation || picture == null) return;
+                cover.setImageBitmap(picture);
+                cover.setVisibility(View.VISIBLE);
+                noArt.setVisibility(View.GONE);
+            });
+        });
     }
 
     private void showTime(int ms, boolean moveThumb) {
@@ -671,10 +738,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             return;
         }
         if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
-        if (Build.VERSION.SDK_INT >= 33 && !started
-                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1);
-        }
         started = true;
         player.start();
         applySpeed();
@@ -722,6 +785,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         handler.removeCallbacks(checkVideo);
         prepared = false;
         playWhenReady = false;
+        seeking = false;
+        seekBusy = false;
+        pendingSeek = -1;
         if (player != null) {
             player.release();
             player = null;
@@ -747,7 +813,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         videoSurface = new Surface(texture);
         if (player == null || index < 0 || !items.get(index).is("video")) return;
         player.setSurface(videoSurface);
-        if (prepared && !player.isPlaying()) seekTo(player.getCurrentPosition());
+        if (prepared && !player.isPlaying()) seekTo(player.getCurrentPosition(), MediaPlayer.SEEK_CLOSEST);
     }
 
     public void onSurfaceTextureSizeChanged(SurfaceTexture texture, int w, int h) {}
@@ -807,7 +873,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         body.addView(t);
     }
 
-    private void entry(LinearLayout body, String name, String value, int color, Runnable action) {
+    private LinearLayout entry(LinearLayout body, String name, String value, int color, Runnable action) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setMinimumHeight(dp(46));
@@ -819,6 +885,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         if (value != null) row.addView(label(value, 13, muted));
         row.setOnClickListener(v -> action.run());
         body.addView(row);
+        return row;
     }
 
     private void choice(LinearLayout body, String name, String[] names, int current, java.util.function.IntConsumer picked) {
@@ -845,6 +912,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         s.setMax(max);
         s.setProgress(progress);
         s.setPadding(dp(12), dp(10), dp(12), dp(10));
+        s.setProgressDrawable(s.getProgressDrawable().mutate());
+        s.setThumb(s.getThumb().mutate());
         s.getProgressDrawable().setColorFilter(accent, PorterDuff.Mode.SRC_IN);
         s.getThumb().setColorFilter(accent, PorterDuff.Mode.SRC_IN);
         return s;
@@ -870,7 +939,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             closeViewer();
             setList(Collections.singletonList(item));
             show(0, 0, true);
-        });
+        }).addView(new Icon(this, item.kind(), tint(item)), 0, square(32));
         if (!recent.isEmpty()) entry(body, "Clear history", null, danger, () -> new AlertDialog.Builder(this)
                 .setTitle("Clear history")
                 .setMessage("Remove all recent files from this list? The files are not deleted.")
@@ -885,7 +954,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             themeMode = at;
             prefs.edit().putInt("themeMode", at).apply();
             if (resolveDark(getResources().getConfiguration()) != dark) recreate();
-            else openPane(Gravity.LEFT);
         });
         choice(body, "Sort", new String[]{"Name A–Z", "Name Z–A", "Type"}, prefs.getInt("sort", 0), at -> {
             prefs.edit().putInt("sort", at).apply();
@@ -904,8 +972,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         body.addView(name);
         if (item.is("video") || item.is("image") && !item.type.startsWith("image/svg")) {
             section(body, "VIEW");
-            entry(body, "Rotate clockwise", "90° ↻", text, () -> turn(90));
-            entry(body, "Rotate counterclockwise", "90° ↺", text, () -> turn(270));
+            entry(body, "Rotate clockwise", null, text, () -> turn(90)).addView(new Icon(this, "rotateRight", muted), square(32));
+            entry(body, "Rotate counterclockwise", null, text, () -> turn(270)).addView(new Icon(this, "rotateLeft", muted), square(32));
             entry(body, "Flip horizontally", flipX ? "On" : "Off", text, () -> {
                 flipX = !flipX;
                 transform();
@@ -979,6 +1047,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         return out;
     }
 
+    private int tint(Item item) {
+        return item.is("video") ? 0xFFE8590C : item.is("audio") ? 0xFF9C6ADE : 0xFF2F9E44;
+    }
+
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
     private LinearLayout column() {
@@ -1033,5 +1105,177 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             if (player.getVideoWidth() > 0) out.append("\nResolution: ").append(player.getVideoWidth()).append(" × ").append(player.getVideoHeight());
         }
         new AlertDialog.Builder(this).setTitle("File info").setMessage(out).setPositiveButton("OK", null).show();
+    }
+
+    public static class Icon extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private String name;
+        int size = 22;
+
+        public Icon(Context c, String name, int color) {
+            super(c);
+            this.name = name;
+            paint.setColor(color);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            setContentDescription(name);
+        }
+
+        public void set(String next) {
+            name = next;
+            setContentDescription(next);
+            invalidate();
+        }
+
+        protected void onDraw(Canvas c) {
+            float px = size * getResources().getDisplayMetrics().density;
+            c.translate((getWidth() - px) / 2f, (getHeight() - px) / 2f);
+            c.scale(px / 24f, px / 24f);
+            paint.setStrokeWidth(1.8f);
+            paint.setStyle(Paint.Style.STROKE);
+            Path p = new Path();
+            switch (name) {
+                case "panelLeft":
+                case "panelRight":
+                    c.drawRoundRect(3, 4, 21, 20, 2.5f, 2.5f, paint);
+                    float x = name.equals("panelLeft") ? 9 : 15;
+                    c.drawLine(x, 4, x, 20, paint);
+                    return;
+                case "rotateRight":
+            case "rotateLeft":
+                if (name.equals("rotateLeft")) c.scale(-1, 1, 12, 12);
+                p.addArc(4, 4, 20, 20, 0, 300);
+                p.moveTo(13.1f, 5.9f); p.lineTo(16, 5.1f); p.lineTo(15.2f, 2.2f);
+                break;
+            case "back":
+                    p.moveTo(15, 5); p.lineTo(8, 12); p.lineTo(15, 19);
+                    break;
+                case "play":
+                    paint.setStyle(Paint.Style.FILL_AND_STROKE);
+                    p.moveTo(8, 5.5f); p.lineTo(19, 12); p.lineTo(8, 18.5f); p.close();
+                    break;
+                case "pause":
+                    paint.setStrokeWidth(3.2f);
+                    p.moveTo(8.5f, 6); p.lineTo(8.5f, 18); p.moveTo(15.5f, 6); p.lineTo(15.5f, 18);
+                    break;
+                case "prev":
+                case "next":
+                    if (name.equals("prev")) c.scale(-1, 1, 12, 12);
+                    paint.setStyle(Paint.Style.FILL_AND_STROKE);
+                    p.moveTo(6, 6); p.lineTo(15, 12); p.lineTo(6, 18); p.close();
+                    p.moveTo(18, 6); p.lineTo(18, 18);
+                    break;
+                case "volume":
+                case "mute":
+                    p.moveTo(4, 9); p.lineTo(8, 9); p.lineTo(13, 5); p.lineTo(13, 19); p.lineTo(8, 15); p.lineTo(4, 15); p.close();
+                    if (name.equals("mute")) {
+                        p.moveTo(17, 9.5f); p.lineTo(22, 14.5f); p.moveTo(22, 9.5f); p.lineTo(17, 14.5f);
+                    } else {
+                        p.moveTo(16.5f, 9); p.quadTo(19, 12, 16.5f, 15); p.moveTo(19, 6.5f); p.quadTo(24, 12, 19, 17.5f);
+                    }
+                    break;
+                case "video":
+                    c.drawRoundRect(3, 6, 16, 18, 2.5f, 2.5f, paint);
+                    p.moveTo(16, 10.5f); p.lineTo(21, 8); p.lineTo(21, 16); p.lineTo(16, 13.5f);
+                    break;
+                case "audio":
+                    c.drawCircle(6.5f, 17.5f, 2.5f, paint);
+                    c.drawCircle(17.5f, 15.5f, 2.5f, paint);
+                    p.moveTo(9, 17.5f); p.lineTo(9, 6); p.lineTo(20, 4); p.lineTo(20, 15.5f);
+                    break;
+                default:
+                    c.drawRoundRect(3, 4, 21, 20, 2.5f, 2.5f, paint);
+                    c.drawCircle(8.5f, 9, 1.5f, paint);
+                    p.moveTo(4, 18); p.lineTo(10, 13); p.lineTo(13, 15.5f); p.lineTo(16.5f, 12); p.lineTo(21, 16);
+            }
+            c.drawPath(p, paint);
+        }
+    }
+
+    public static class PlaybackService extends Service {
+        static Consumer<String> control;
+        private MediaSession session;
+
+        static void update(Context c, String title, boolean playing, long position, long duration, float speed) {
+            Intent i = new Intent(c, PlaybackService.class).putExtra("title", title).putExtra("playing", playing)
+                    .putExtra("position", position).putExtra("duration", duration).putExtra("speed", speed);
+            try {
+                c.startForegroundService(i);
+            } catch (Exception ignored) {}
+        }
+
+        public void onCreate() {
+            super.onCreate();
+            getSystemService(NotificationManager.class).createNotificationChannel(
+                    new NotificationChannel("playback", "Playback", NotificationManager.IMPORTANCE_LOW));
+            session = new MediaSession(this, "MediaPlayer");
+            session.setCallback(new MediaSession.Callback() {
+                public void onPlay() { send("play"); }
+                public void onPause() { send("pause"); }
+                public void onSkipToNext() { send("next"); }
+                public void onSkipToPrevious() { send("prev"); }
+                public void onSeekTo(long to) { send("seek:" + to); }
+            });
+            session.setActive(true);
+        }
+
+        private void send(String action) {
+            if (control != null) control.accept(action);
+        }
+
+        private Notification.Action action(int icon, String label, String name) {
+            PendingIntent p = PendingIntent.getService(this, name.hashCode(),
+                    new Intent(this, PlaybackService.class).setAction(name), PendingIntent.FLAG_IMMUTABLE);
+            return new Notification.Action.Builder(icon, label, p).build();
+        }
+
+        public int onStartCommand(Intent i, int flags, int id) {
+            if (i == null) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            if (i.getAction() != null) {
+                send(i.getAction());
+                return START_NOT_STICKY;
+            }
+            String title = i.getStringExtra("title");
+            boolean playing = i.getBooleanExtra("playing", false);
+            session.setMetadata(new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                    .putLong(MediaMetadata.METADATA_KEY_DURATION, i.getLongExtra("duration", 0)).build());
+            session.setPlaybackState(new PlaybackState.Builder()
+                    .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
+                            | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO)
+                    .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                            i.getLongExtra("position", 0), playing ? i.getFloatExtra("speed", 1f) : 0f)
+                    .build());
+            PendingIntent open = PendingIntent.getActivity(this, 0, getPackageManager().getLaunchIntentForPackage(getPackageName()),
+                    PendingIntent.FLAG_IMMUTABLE);
+            startForeground(1, new Notification.Builder(this, "playback")
+                    .setSmallIcon(android.R.drawable.ic_media_play)
+                    .setContentTitle(title)
+                    .setContentIntent(open)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC)
+                    .addAction(action(android.R.drawable.ic_media_previous, "Previous", "prev"))
+                    .addAction(playing ? action(android.R.drawable.ic_media_pause, "Pause", "pause")
+                            : action(android.R.drawable.ic_media_play, "Play", "play"))
+                    .addAction(action(android.R.drawable.ic_media_next, "Next", "next"))
+                    .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0, 1, 2))
+                    .build());
+            return START_NOT_STICKY;
+        }
+
+        public void onTaskRemoved(Intent root) {
+            send("pause");
+            stopSelf();
+        }
+
+        public void onDestroy() {
+            session.release();
+            super.onDestroy();
+        }
+
+        public IBinder onBind(Intent i) {
+            return null;
+        }
     }
 }
