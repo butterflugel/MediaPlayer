@@ -2,9 +2,9 @@ package com.butterflugel.mediaplayer;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.pm.PackageManager;
-import android.media.audiofx.Visualizer;
 import android.content.*;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.*;
 import android.graphics.drawable.*;
@@ -13,6 +13,7 @@ import android.net.Uri;
 import android.os.*;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.text.TextUtils;
 import android.util.Base64;
 import android.view.*;
 import android.webkit.WebView;
@@ -21,53 +22,53 @@ import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
 
-public class MainActivity extends Activity implements SurfaceHolder.Callback {
+public class MainActivity extends Activity implements TextureView.SurfaceTextureListener {
     private static final int OPEN_FILES = 1, OPEN_FOLDER = 2;
-    private int bg, bar, text, muted, accent;
-    private SharedPreferences prefs;
-    private FrameLayout scrim;
-    private Icon playIcon;
-    private LinearLayout volumeRow;
-    private SeekBar volume;
-    private VisualView visual;
-    private Visualizer capture;
-    private boolean visualOn, external;
-    private int rotation, style, volumeStart;
-    private float speed = 1f;
+    private static final float[] SPEEDS = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
 
     static class Item {
         final Uri uri;
         final String name, type;
         Item(Uri uri, String name, String type) { this.uri = uri; this.name = name; this.type = type; }
+        boolean is(String kind) { return type.startsWith(kind + "/"); }
+        String kind() { return is("video") ? "video" : is("audio") ? "audio" : "image"; }
     }
 
     private final List<Item> items = new ArrayList<>();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private int bg, surfaceColor, line, text, muted, accent, danger;
+    private boolean dark, prepared, playWhenReady, looping, muteOn, seeking, rendered, external, moved, flipX, flipY;
+    private int themeMode, index = -1, resumeAt, generation, rotation, level, speedAt;
+    private float scale = 1f, downX, downY, lastX, lastY;
+    private SharedPreferences prefs;
     private ArrayAdapter<Item> adapter;
-    private LinearLayout library, viewer, topBar, controls;
-    private FrameLayout stage;
-    private SurfaceView surface;
+    private LinearLayout library, viewer, topBar, controls, transport;
+    private FrameLayout stage, scrim;
+    private ScrollView pane;
+    private int paneSide;
+    private TextureView video;
+    private Surface videoSurface;
     private ImageView image;
     private WebView svg;
-    private TextView title, message, time;
+    private TextView title, message, elapsed, total;
     private SeekBar seek;
+    private Icon playIcon, muteIcon;
     private MediaPlayer player;
     private AudioManager audio;
     private AudioFocusRequest focus;
-    private int index = -1, resumeAt, generation;
-    private boolean prepared, playWhenReady, looping, seeking;
-    private float downX, downY, lastX, lastY;
-    private boolean moved;
 
     private final Runnable tick = new Runnable() {
         public void run() {
-            if (prepared && !seeking) {
-                seek.setProgress(player.getCurrentPosition());
-                time.setText(clock(player.getCurrentPosition()) + " / " + clock(player.getDuration()));
-            }
-            volume.setProgress(audio.getStreamVolume(AudioManager.STREAM_MUSIC));
-            handler.postDelayed(this, 500);
+            if (prepared && !seeking) showTime(player.getCurrentPosition(), true);
+            handler.postDelayed(this, 100);
+        }
+    };
+
+    private final Runnable checkVideo = () -> {
+        if (prepared && !rendered && videoSurface != null && items.get(index).is("video") && player.isPlaying()) {
+            message.setText("This phone’s video decoder can’t display this video"
+                    + (player.getVideoWidth() > 0 ? " (" + player.getVideoWidth() + " × " + player.getVideoHeight() + ")" : ""));
         }
     };
 
@@ -77,20 +78,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     protected void onCreate(Bundle state) {
         prefs = getSharedPreferences("media", MODE_PRIVATE);
-        boolean light = prefs.getBoolean("light", false);
-        setTheme(light ? android.R.style.Theme_Material_Light_NoActionBar : android.R.style.Theme_Material_NoActionBar);
+        themeMode = prefs.getInt("themeMode", 0);
+        dark = resolveDark(getResources().getConfiguration());
+        setTheme(dark ? android.R.style.Theme_Material_NoActionBar : android.R.style.Theme_Material_Light_NoActionBar);
         super.onCreate(state);
-        bg = light ? 0xFFF4F6F9 : 0xFF0F1116;
-        bar = light ? 0xFFFFFFFF : 0xFF161922;
-        text = light ? 0xFF171A21 : 0xFFE7E9F0;
-        muted = light ? 0xFF667085 : 0xFF8F97AB;
-        accent = light ? 0xFF0B7285 : 0xFF1098AD;
-        getWindow().setStatusBarColor(0xFF000000);
-        getWindow().setNavigationBarColor(0xFF000000);
+        bg = dark ? 0xFF0F1116 : 0xFFF4F6F9;
+        surfaceColor = dark ? 0xFF161922 : 0xFFFFFFFF;
+        line = dark ? 0xFF272C38 : 0xFFD7DCE6;
+        text = dark ? 0xFFE7E9F0 : 0xFF171A21;
+        muted = dark ? 0xFF8F97AB : 0xFF667085;
+        accent = dark ? 0xFF1098AD : 0xFF0B7285;
+        danger = dark ? 0xFFFF6B6B : 0xFFC92A2A;
+        getWindow().setStatusBarColor(surfaceColor);
+        getWindow().setNavigationBarColor(surfaceColor);
+        if (!dark) getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
-        style = prefs.getInt("style", 0);
-        speed = prefs.getFloat("speed", 1f);
         looping = prefs.getBoolean("loop", false);
+        level = prefs.getInt("level", 100);
+        muteOn = prefs.getBoolean("mute", false);
+        speedAt = Math.max(0, Math.min(SPEEDS.length - 1, prefs.getInt("speedAt", 2)));
         audio = (AudioManager) getSystemService(AUDIO_SERVICE);
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attributes())
@@ -98,27 +104,37 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 .build();
         buildUi();
         registerReceiver(noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
-        if (state != null) {
-            visualOn = state.getBoolean("visual") && allowedToCapture();
-            external = state.getBoolean("external");
-            ArrayList<String> uris = state.getStringArrayList("uris");
-            ArrayList<String> names = state.getStringArrayList("names");
-            ArrayList<String> types = state.getStringArrayList("types");
-            if (uris != null) {
-                for (int i = 0; i < uris.size(); i++) items.add(new Item(Uri.parse(uris.get(i)), names.get(i), types.get(i)));
-                adapter.notifyDataSetChanged();
-                int at = state.getInt("index", -1);
-                if (at >= 0) show(at, state.getInt("position"), false);
+        PlaybackService.control = action -> {
+            if (action.equals("play")) play();
+            else if (action.equals("pause")) pause();
+            else if (action.equals("next")) step(1);
+            else if (action.equals("prev")) step(-1);
+            else if (action.startsWith("seek:") && prepared) {
+                seekTo((int) Long.parseLong(action.substring(5)));
+                publish();
             }
-        } else {
+        };
+        if (state == null) {
             handleIntent(getIntent());
+            return;
         }
+        external = state.getBoolean("external");
+        ArrayList<String> uris = state.getStringArrayList("uris");
+        ArrayList<String> names = state.getStringArrayList("names");
+        ArrayList<String> types = state.getStringArrayList("types");
+        if (uris != null) {
+            for (int i = 0; i < uris.size(); i++) items.add(new Item(Uri.parse(uris.get(i)), names.get(i), types.get(i)));
+            adapter.notifyDataSetChanged();
+            int at = state.getInt("index", -1);
+            if (at >= 0) show(at, state.getInt("position"), state.getBoolean("playing"));
+        }
+        if (state.getBoolean("drawer")) openPane(Gravity.LEFT);
     }
 
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
-        out.putBoolean("visual", visualOn);
         out.putBoolean("external", external);
+        out.putBoolean("drawer", pane != null && paneSide == Gravity.LEFT);
         if (items.size() > 1000) return;
         ArrayList<String> uris = new ArrayList<>(), names = new ArrayList<>(), types = new ArrayList<>();
         for (Item i : items) {
@@ -131,6 +147,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         out.putStringArrayList("types", types);
         out.putInt("index", index);
         out.putInt("position", prepared ? player.getCurrentPosition() : resumeAt);
+        out.putBoolean("playing", prepared && player.isPlaying());
+    }
+
+    public void onConfigurationChanged(Configuration c) {
+        super.onConfigurationChanged(c);
+        if (resolveDark(c) != dark) recreate();
+    }
+
+    private boolean resolveDark(Configuration c) {
+        if (themeMode != 0) return themeMode == 2;
+        return (c.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
     }
 
     protected void onNewIntent(Intent i) {
@@ -138,32 +165,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         handleIntent(i);
     }
 
-    protected void onPause() {
-        super.onPause();
-        pause();
-        if (visual != null) visual.onPause();
-    }
-
     protected void onDestroy() {
         unregisterReceiver(noisy);
         release();
+        stopService(new Intent(this, PlaybackService.class));
+        PlaybackService.control = null;
         io.shutdown();
         super.onDestroy();
     }
 
-    protected void onResume() {
-        super.onResume();
-        if (visual != null) visual.onResume();
-    }
-
     public void onBackPressed() {
-        if (scrim.getVisibility() == View.VISIBLE) scrim.setVisibility(View.GONE);
+        if (pane != null) closePane();
         else if (viewer.getVisibility() == View.VISIBLE) closeViewer();
         else super.onBackPressed();
     }
 
     private void handleIntent(Intent i) {
         if (!Intent.ACTION_VIEW.equals(i.getAction()) || i.getData() == null) return;
+        closePane();
         setList(Collections.singletonList(describe(i.getData())));
         external = true;
         show(0, 0, true);
@@ -174,30 +193,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         root.setBackgroundColor(bg);
 
         library = column();
-        LinearLayout head = row();
-        head.addView(icon("menu", v -> appPanel()), square());
-        TextView brand = label("Media Player");
-        brand.setTextSize(18);
-        head.addView(brand, weighted());
-        library.addView(head);
+        LinearLayout header = bar();
+        header.addView(icon("panelLeft", v -> openPane(Gravity.LEFT)), square(48));
+        TextView brand = label("Media Player", 17, text);
+        brand.setTypeface(null, Typeface.BOLD);
+        header.addView(brand, weighted());
+        library.addView(header);
+        library.addView(divider());
         adapter = new ArrayAdapter<Item>(this, 0, items) {
             public View getView(int at, View old, ViewGroup parent) {
                 Item item = getItem(at);
-                LinearLayout line = new LinearLayout(MainActivity.this);
-                line.setGravity(Gravity.CENTER_VERTICAL);
-                line.setPadding(dp(8), dp(4), dp(8), dp(4));
-                String kind = item.type.startsWith("video/") ? "video" : item.type.startsWith("audio/") ? "audio" : "image";
-                line.addView(new Icon(MainActivity.this, kind, accent), square());
-                TextView name = label(item.name);
+                LinearLayout row = new LinearLayout(MainActivity.this);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(8), dp(6), dp(8), dp(6));
+                row.addView(new Icon(MainActivity.this, item.kind(), accent), square(44));
+                TextView name = label(item.name, 15, text);
                 name.setSingleLine();
-                line.addView(name, weighted());
-                return line;
+                name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                row.addView(name, weighted());
+                return row;
             }
         };
         ListView list = new ListView(this);
         list.setAdapter(adapter);
         list.setOnItemClickListener((p, v, at, id) -> show(at, 0, true));
-        TextView empty = label("Open files or a folder to begin");
+        TextView empty = label("Open the left panel to add files or a folder", 14, muted);
         empty.setGravity(Gravity.CENTER);
         library.addView(empty, new LinearLayout.LayoutParams(-1, 0, 1));
         library.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -206,18 +226,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         viewer = column();
         viewer.setVisibility(View.GONE);
-        topBar = row();
-        topBar.addView(icon("back", v -> closeViewer()), square());
-        title = label("");
+        topBar = bar();
+        topBar.addView(icon("panelLeft", v -> openPane(Gravity.LEFT)), square(48));
+        topBar.addView(icon("back", v -> closeViewer()), square(48));
+        title = label("", 15, text);
         title.setSingleLine();
+        title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         topBar.addView(title, weighted());
-        topBar.addView(icon("more", v -> filePanel()), square());
+        topBar.addView(icon("panelRight", v -> openPane(Gravity.RIGHT)), square(48));
         viewer.addView(topBar);
 
         stage = new FrameLayout(this);
         stage.setBackgroundColor(Color.BLACK);
-        surface = new SurfaceView(this);
-        surface.getHolder().addCallback(this);
+        video = new TextureView(this);
+        video.setSurfaceTextureListener(this);
         image = new ImageView(this);
         svg = new WebView(this);
         svg.getSettings().setBuiltInZoomControls(true);
@@ -225,9 +247,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         svg.getSettings().setBlockNetworkLoads(true);
         svg.getSettings().setUseWideViewPort(true);
         svg.getSettings().setLoadWithOverviewMode(true);
-        message = label("");
+        message = label("", 15, 0xFFE7E9F0);
         message.setGravity(Gravity.CENTER);
-        stage.addView(surface, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        stage.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         stage.addView(image, new FrameLayout.LayoutParams(-1, -1));
         stage.addView(svg, new FrameLayout.LayoutParams(-1, -1));
         stage.addView(message, new FrameLayout.LayoutParams(-1, -1));
@@ -240,9 +262,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
         GestureDetector taps = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             public boolean onSingleTapConfirmed(MotionEvent e) {
-                int v = topBar.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE;
-                topBar.setVisibility(v);
-                controls.setVisibility(v);
+                setBars(topBar.getVisibility() != View.VISIBLE);
                 return true;
             }
             public boolean onDoubleTap(MotionEvent e) {
@@ -257,77 +277,112 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             return true;
         });
         stage.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            if (r - l != or - ol || b - t != ob - ot) handler.post(() -> { fitVideo(); zoom(scale); });
+            if (r - l != or - ol || b - t != ob - ot) handler.post(this::transform);
         });
         viewer.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
 
         controls = column();
-        controls.setBackgroundColor(bar);
-        seek = new SeekBar(this);
+        controls.setBackgroundColor(surfaceColor);
+        controls.addView(divider());
+        transport = column();
+        transport.setPadding(dp(12), dp(14), dp(12), dp(8));
+        LinearLayout timeline = new LinearLayout(this);
+        timeline.setGravity(Gravity.CENTER_VERTICAL);
+        elapsed = label("", 12, muted);
+        total = label("", 12, muted);
+        elapsed.setGravity(Gravity.CENTER);
+        total.setGravity(Gravity.CENTER);
+        seek = slider(1, 0);
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar s, int value, boolean user) {
-                if (user && prepared) {
-                    player.seekTo(value);
-                    time.setText(clock(value) + " / " + clock(player.getDuration()));
-                }
+                if (!user || !prepared) return;
+                seekTo(value);
+                showTime(value, false);
             }
             public void onStartTrackingTouch(SeekBar s) { seeking = true; }
-            public void onStopTrackingTouch(SeekBar s) { seeking = false; }
+            public void onStopTrackingTouch(SeekBar s) {
+                seeking = false;
+                publish();
+            }
         });
-        time = label("");
-        time.setGravity(Gravity.CENTER);
-        controls.addView(seek);
-        controls.addView(time);
-        LinearLayout buttons = row();
+        timeline.addView(elapsed, new LinearLayout.LayoutParams(dp(56), -2));
+        timeline.addView(seek, weighted());
+        timeline.addView(total, new LinearLayout.LayoutParams(dp(56), -2));
+        transport.addView(timeline);
+        LinearLayout buttons = new LinearLayout(this);
         buttons.setGravity(Gravity.CENTER);
-        buttons.addView(icon("prev", v -> step(-1)), weighted(52));
-        playIcon = icon("play", v -> { if (prepared && player.isPlaying()) pause(); else play(); });
-        buttons.addView(playIcon, weighted(52));
-        buttons.addView(icon("next", v -> step(1)), weighted(52));
-        controls.addView(buttons);
-        volumeRow = row();
-        volumeRow.addView(new Icon(this, "volume", muted), square());
-        volume = new SeekBar(this);
-        volume.setMax(audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        buttons.setPadding(0, dp(6), 0, dp(6));
+        buttons.addView(icon("prev", v -> step(-1)), square(56));
+        playIcon = new Icon(this, "play", Color.WHITE);
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(accent);
+        playIcon.setBackground(circle);
+        playIcon.setOnClickListener(v -> { if (prepared && player.isPlaying()) pause(); else play(); });
+        LinearLayout.LayoutParams middle = square(60);
+        middle.setMargins(dp(20), 0, dp(20), 0);
+        buttons.addView(playIcon, middle);
+        buttons.addView(icon("next", v -> step(1)), square(56));
+        transport.addView(buttons);
+        LinearLayout sound = new LinearLayout(this);
+        sound.setGravity(Gravity.CENTER_VERTICAL);
+        muteIcon = icon(muteOn ? "mute" : "volume", v -> {
+            muteOn = !muteOn;
+            applyVolume();
+        });
+        SeekBar volume = slider(100, level);
         volume.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar s, int value, boolean user) {
-                if (user) audio.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0);
+                if (!user) return;
+                level = value;
+                muteOn = false;
+                applyVolume();
             }
             public void onStartTrackingTouch(SeekBar s) {}
             public void onStopTrackingTouch(SeekBar s) {}
         });
-        volumeRow.addView(volume, weighted());
-        controls.addView(volumeRow);
+        sound.addView(muteIcon, new LinearLayout.LayoutParams(dp(56), dp(44)));
+        sound.addView(volume, weighted());
+        sound.addView(new View(this), new LinearLayout.LayoutParams(dp(56), 1));
+        transport.addView(sound);
+        controls.addView(transport);
         viewer.addView(controls);
         root.addView(viewer);
+
         scrim = new FrameLayout(this);
         scrim.setBackgroundColor(0x88000000);
         scrim.setVisibility(View.GONE);
-        scrim.setOnClickListener(v -> scrim.setVisibility(View.GONE));
+        scrim.setOnClickListener(v -> closePane());
         root.addView(scrim);
         setContentView(root);
     }
 
-    private float scale = 1f;
+    private void setBars(boolean on) {
+        topBar.setVisibility(on ? View.VISIBLE : View.GONE);
+        controls.setVisibility(on ? View.VISIBLE : View.GONE);
+    }
 
     private float[] shown() {
         Drawable d = image.getDrawable();
         float w = image.getWidth(), h = image.getHeight();
         if (d == null || d.getIntrinsicWidth() <= 0 || w == 0 || h == 0) return new float[]{w, h, 1};
         float dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
-        float flat = Math.min(w / dw, h / dh);
         boolean turned = rotation % 180 != 0;
         float ow = turned ? dh : dw, oh = turned ? dw : dh;
         float fit = Math.min(w / ow, h / oh);
-        return new float[]{ow * fit, oh * fit, fit / flat};
+        return new float[]{ow * fit, oh * fit, fit / Math.min(w / dw, h / dh)};
     }
+
+    private float signX() { return (rotation % 180 != 0 ? flipY : flipX) ? -1 : 1; }
+
+    private float signY() { return (rotation % 180 != 0 ? flipX : flipY) ? -1 : 1; }
 
     private void zoom(float next) {
         scale = next;
         float base = shown()[2];
         image.setRotation(rotation);
-        image.setScaleX(base * scale);
-        image.setScaleY(base * scale);
+        image.setScaleX(base * scale * signX());
+        image.setScaleY(base * scale * signY());
         clampPan(image.getTranslationX(), image.getTranslationY());
     }
 
@@ -339,6 +394,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         image.setTranslationY(Math.max(-my, Math.min(my, y)));
     }
 
+    private void transform() {
+        zoom(scale);
+        if (player == null || !prepared) return;
+        int w = player.getVideoWidth(), h = player.getVideoHeight();
+        if (w <= 0 || h <= 0 || stage.getWidth() == 0) return;
+        boolean turned = rotation % 180 != 0;
+        float s = Math.min((float) stage.getWidth() / (turned ? h : w), (float) stage.getHeight() / (turned ? w : h));
+        video.setLayoutParams(new FrameLayout.LayoutParams(Math.round(w * s), Math.round(h * s), Gravity.CENTER));
+        video.setRotation(rotation);
+        video.setScaleX(signX());
+        video.setScaleY(signY());
+    }
+
     private void swipeOrPan(MotionEvent e) {
         float x = e.getX(), y = e.getY();
         int action = e.getActionMasked();
@@ -346,23 +414,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             downX = lastX = x;
             downY = lastY = y;
             moved = false;
-            volumeStart = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
         } else if (e.getPointerCount() > 1) {
             moved = true;
         } else if (action == MotionEvent.ACTION_MOVE && scale > 1f) {
             if (Math.abs(x - lastX) < dp(80) && Math.abs(y - lastY) < dp(80)) {
                 clampPan(image.getTranslationX() + x - lastX, image.getTranslationY() + y - lastY);
             }
-        } else if (action == MotionEvent.ACTION_MOVE && !moved && surface.getVisibility() == View.VISIBLE
-                && Math.abs(y - downY) > dp(30) && Math.abs(y - downY) > 2 * Math.abs(x - downX)) {
-            int max = volume.getMax();
-            int level = Math.max(0, Math.min(max, volumeStart + Math.round((downY - y) / Math.max(1, stage.getHeight()) * max * 1.5f)));
-            audio.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0);
-            volume.setProgress(level);
         } else if (action == MotionEvent.ACTION_UP && !moved && scale == 1f
                 && Math.abs(x - downX) > dp(80) && Math.abs(x - downX) > 2 * Math.abs(y - downY)) {
-            if (visual != null) setStyle((style + (x < downX ? 1 : VisualView.STYLES.length - 1)) % VisualView.STYLES.length);
-            else step(x < downX ? 1 : -1);
+            step(x < downX ? 1 : -1);
         }
         lastX = x;
         lastY = y;
@@ -383,6 +443,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             picked.add(describe(data.getData()));
         }
         for (Item item : picked) persist(item.uri);
+        closeViewer();
         setList(picked);
         if (picked.size() == 1) show(0, 0, true);
     }
@@ -433,7 +494,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void step(int by) {
-        if (items.size() > 1) show((index + by + items.size()) % items.size(), 0, true);
+        if (index < 0) return;
+        boolean playing = player != null;
+        for (int i = 1; i < items.size(); i++) {
+            int at = Math.floorMod(index + by * i, items.size());
+            if (hidden && playing && items.get(at).is("image")) continue;
+            show(at, 0, true);
+            return;
+        }
     }
 
     private void show(int at, int position, boolean autoplay) {
@@ -444,28 +512,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         Item item = items.get(at);
         library.setVisibility(View.GONE);
         viewer.setVisibility(View.VISIBLE);
-        topBar.setVisibility(View.VISIBLE);
-        controls.setVisibility(View.VISIBLE);
+        setBars(true);
         title.setText(item.name);
+        message.setText("");
         if (!external) remember(item);
         rotation = 0;
+        flipX = flipY = false;
+        scale = 1f;
+        image.setImageDrawable(null);
         image.setTranslationX(0);
         image.setTranslationY(0);
-        message.setText("");
-        boolean picture = item.type.startsWith("image/");
-        boolean vector = item.type.startsWith("image/svg");
         zoom(1f);
-        image.setImageDrawable(null);
+        boolean picture = item.is("image"), vector = item.type.startsWith("image/svg");
         image.setVisibility(picture && !vector ? View.VISIBLE : View.GONE);
         svg.loadUrl("about:blank");
         svg.setVisibility(vector ? View.VISIBLE : View.GONE);
-        surface.setVisibility(item.type.startsWith("video/") ? View.VISIBLE : View.GONE);
-        seek.setVisibility(picture ? View.GONE : View.VISIBLE);
-        time.setVisibility(picture ? View.GONE : View.VISIBLE);
-        playIcon.setVisibility(picture ? View.GONE : View.VISIBLE);
-        volumeRow.setVisibility(picture ? View.GONE : View.VISIBLE);
-        volume.setProgress(audio.getStreamVolume(AudioManager.STREAM_MUSIC));
-        showVisual(visualOn && item.type.startsWith("audio/"));
+        video.setVisibility(item.is("video") ? View.VISIBLE : View.GONE);
+        transport.setVisibility(picture ? View.GONE : View.VISIBLE);
+        if (picture) stopService(new Intent(this, PlaybackService.class));
         if (vector) loadSvg(item);
         else if (picture) loadImage(item);
         else prepare(item);
@@ -500,7 +564,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if (d == null) { message.setText("This image can’t be opened"); return; }
                 image.setImageDrawable(d);
                 zoom(1f);
-                if (Build.VERSION.SDK_INT >= 28 && d instanceof AnimatedImageDrawable) ((AnimatedImageDrawable) d).start();
+                if (Build.VERSION.SDK_INT >= 28 && d instanceof AnimatedImageDrawable) {
+                    ((AnimatedImageDrawable) d).setRepeatCount(AnimatedImageDrawable.REPEAT_INFINITE);
+                    ((AnimatedImageDrawable) d).start();
+                }
             });
         });
     }
@@ -524,28 +591,44 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void prepare(Item item) {
-        if (item.type.startsWith("audio/")) message.setText("🎵\n\n" + item.name);
-        time.setText("Loading…");
+        if (item.is("audio")) message.setText("♫\n\n" + item.name);
+        seek.setProgress(0);
+        elapsed.setText("…");
+        total.setText("");
+        rendered = false;
         player = new MediaPlayer();
         try {
             player.setAudioAttributes(attributes());
+            player.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
             player.setDataSource(this, item.uri);
             player.setLooping(looping);
-            if (surface.getHolder().getSurface().isValid()) player.setDisplay(surface.getHolder());
-            player.setOnVideoSizeChangedListener((p, w, h) -> fitVideo());
+            player.setSurface(item.is("video") ? videoSurface : null);
+            applyVolume();
+            player.setOnVideoSizeChangedListener((p, w, h) -> transform());
+            player.setOnInfoListener((p, what, extra) -> {
+                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                    rendered = true;
+                    message.setText(items.get(index).is("audio") ? message.getText() : "");
+                }
+                return false;
+            });
             player.setOnPreparedListener(p -> {
                 prepared = true;
-                seek.setMax(p.getDuration());
-                p.seekTo(resumeAt);
-                seek.setProgress(resumeAt);
-                time.setText(clock(resumeAt) + " / " + clock(p.getDuration()));
-                if (visual != null) startCapture();
+                seek.setMax(Math.max(1, p.getDuration()));
+                if (resumeAt > 0) seekTo(resumeAt);
+                showTime(resumeAt, true);
+                transform();
                 if (playWhenReady) play();
+                else publish();
                 handler.post(tick);
             });
             player.setOnCompletionListener(p -> {
-                if (index < items.size() - 1) step(1);
-                else pause();
+                for (int at = index + 1; at < items.size(); at++) {
+                    if (hidden && items.get(at).is("image")) continue;
+                    show(at, 0, true);
+                    return;
+                }
+                pause();
             });
             player.setOnErrorListener((p, what, extra) -> {
                 release();
@@ -559,43 +642,100 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    private void seekTo(int ms) {
+        player.seekTo(ms, MediaPlayer.SEEK_CLOSEST);
+    }
+
+    private void showTime(int ms, boolean moveThumb) {
+        int length = player.getDuration();
+        if (moveThumb) seek.setProgress(ms);
+        elapsed.setText(clock(ms, length));
+        total.setText(clock(length, length));
+    }
+
+    private boolean started, hidden;
+
+    protected void onStart() {
+        super.onStart();
+        hidden = false;
+    }
+
+    protected void onStop() {
+        super.onStop();
+        hidden = true;
+    }
+
     private void play() {
         if (!prepared) {
             playWhenReady = true;
             return;
         }
         if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
+        if (Build.VERSION.SDK_INT >= 33 && !started
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1);
+        }
+        started = true;
         player.start();
         applySpeed();
         playIcon.set("pause");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        handler.removeCallbacks(checkVideo);
+        handler.postDelayed(checkVideo, 3000);
+        publish();
     }
 
     private void pause() {
         playWhenReady = false;
-        if (prepared && player.isPlaying()) player.pause();
         if (playIcon != null) playIcon.set("play");
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (prepared) {
+            if (player.isPlaying()) player.pause();
+            publish();
+        }
+    }
+
+    private void publish() {
+        if (!prepared || !started) return;
+        PlaybackService.update(this, items.get(index).name, player.isPlaying(), player.getCurrentPosition(),
+                player.getDuration(), SPEEDS[speedAt]);
+    }
+
+    private void applySpeed() {
+        try {
+            player.setPlaybackParams(player.getPlaybackParams().setSpeed(SPEEDS[speedAt]));
+        } catch (Exception e) {
+            Toast.makeText(this, "This speed isn’t supported", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void applyVolume() {
+        float v = muteOn ? 0 : (level / 100f) * (level / 100f);
+        if (player != null) player.setVolume(v, v);
+        muteIcon.set(muteOn || level == 0 ? "mute" : "volume");
+        prefs.edit().putInt("level", level).putBoolean("mute", muteOn).apply();
     }
 
     private void release() {
         generation++;
         handler.removeCallbacks(tick);
-        pause();
+        handler.removeCallbacks(checkVideo);
         prepared = false;
-        stopCapture();
+        playWhenReady = false;
         if (player != null) {
             player.release();
             player = null;
             audio.abandonAudioFocusRequest(focus);
         }
-        if (seek != null) seek.setProgress(0);
+        if (playIcon != null) playIcon.set("play");
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
     private void closeViewer() {
         release();
-        showVisual(false);
-        scrim.setVisibility(View.GONE);
+        stopService(new Intent(this, PlaybackService.class));
+        started = false;
+        closePane();
         index = -1;
         image.setImageDrawable(null);
         svg.loadUrl("about:blank");
@@ -603,244 +743,208 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         library.setVisibility(View.VISIBLE);
     }
 
-    private void fitVideo() {
-        if (player == null) return;
-        int w = player.getVideoWidth(), h = player.getVideoHeight();
-        if (w == 0 || h == 0) return;
-        float s = Math.min((float) stage.getWidth() / w, (float) stage.getHeight() / h);
-        surface.setLayoutParams(new FrameLayout.LayoutParams((int) (w * s), (int) (h * s), Gravity.CENTER));
+    public void onSurfaceTextureAvailable(SurfaceTexture texture, int w, int h) {
+        videoSurface = new Surface(texture);
+        if (player == null || index < 0 || !items.get(index).is("video")) return;
+        player.setSurface(videoSurface);
+        if (prepared && !player.isPlaying()) seekTo(player.getCurrentPosition());
     }
 
-    public void surfaceCreated(SurfaceHolder holder) {
-        if (player == null) return;
-        player.setDisplay(holder);
-        if (prepared && !player.isPlaying()) player.seekTo(player.getCurrentPosition());
+    public void onSurfaceTextureSizeChanged(SurfaceTexture texture, int w, int h) {}
+
+    public void onSurfaceTextureUpdated(SurfaceTexture texture) {}
+
+    public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
+        if (player != null) player.setSurface(null);
+        if (videoSurface != null) videoSurface.release();
+        videoSurface = null;
+        return true;
     }
 
-    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
-
-    public void surfaceDestroyed(SurfaceHolder holder) {
-        if (player != null) player.setDisplay(null);
-    }
-
-    private String clock(int ms) {
-        int s = Math.max(0, ms) / 1000;
+    private String clock(int ms, int length) {
+        ms = Math.max(0, ms);
+        int s = ms / 1000;
+        if (length < 60000) return String.format(Locale.US, "0:%02d.%d", s, ms / 100 % 10);
         return s >= 3600 ? String.format(Locale.US, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
                 : String.format(Locale.US, "%d:%02d", s / 60, s % 60);
     }
 
-    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
-
-    private LinearLayout column() {
-        LinearLayout l = new LinearLayout(this);
-        l.setOrientation(LinearLayout.VERTICAL);
-        return l;
-    }
-
-    private LinearLayout row() {
-        LinearLayout l = new LinearLayout(this);
-        l.setBackgroundColor(bar);
-        l.setGravity(Gravity.CENTER_VERTICAL);
-        l.setPadding(dp(4), dp(4), dp(4), dp(4));
-        return l;
-    }
-
-    private LinearLayout.LayoutParams weighted() { return new LinearLayout.LayoutParams(0, -2, 1); }
-
-    private LinearLayout.LayoutParams weighted(int height) { return new LinearLayout.LayoutParams(0, dp(height), 1); }
-
-    private LinearLayout.LayoutParams square() { return new LinearLayout.LayoutParams(dp(44), dp(44)); }
-
-    private TextView label(String value) {
-        TextView t = new TextView(this);
-        t.setText(value);
-        t.setTextColor(text);
-        t.setPadding(dp(12), dp(6), dp(12), dp(6));
-        return t;
-    }
-
-    private Icon icon(String name, View.OnClickListener click) {
-        Icon i = new Icon(this, name, text);
-        i.setOnClickListener(click);
-        return i;
-    }
-
-    private LinearLayout panel(int side, String heading) {
+    private void openPane(int side) {
+        if (side == Gravity.RIGHT && index < 0) return;
+        boolean fresh = pane == null || paneSide != side;
+        int y = fresh ? 0 : pane.getScrollY();
         scrim.removeAllViews();
+        paneSide = side;
+        pane = new ScrollView(this);
+        pane.setBackgroundColor(surfaceColor);
+        pane.setClickable(true);
         LinearLayout body = column();
-        body.setPadding(dp(8), dp(16), dp(8), dp(16));
-        TextView head = label(heading);
-        head.setTextColor(accent);
-        head.setTextSize(18);
-        body.addView(head);
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(bar);
-        scroll.setClickable(true);
-        scroll.addView(body);
-        scrim.addView(scroll, new FrameLayout.LayoutParams(dp(270), -1, side));
+        body.setPadding(dp(16), dp(12), dp(16), dp(24));
+        pane.addView(body);
+        if (side == Gravity.LEFT) appPane(body); else filePane(body);
+        scrim.addView(pane, new FrameLayout.LayoutParams(dp(300), -1, side));
         scrim.setVisibility(View.VISIBLE);
-        return body;
+        if (fresh) {
+            pane.setTranslationX(side == Gravity.LEFT ? -dp(300) : dp(300));
+            pane.animate().translationX(0).setDuration(200).start();
+        } else {
+            final ScrollView current = pane;
+            current.post(() -> current.scrollTo(0, y));
+        }
     }
 
-    private void entry(LinearLayout body, String name, Runnable action) {
-        TextView t = label(name);
-        t.setTextSize(15);
-        t.setPadding(dp(12), dp(12), dp(12), dp(12));
-        t.setOnClickListener(v -> {
-            scrim.setVisibility(View.GONE);
-            action.run();
-        });
+    private void closePane() {
+        if (scrim == null) return;
+        scrim.setVisibility(View.GONE);
+        scrim.removeAllViews();
+        pane = null;
+    }
+
+    private void section(LinearLayout body, String name) {
+        TextView t = label(name, 12, muted);
+        t.setTypeface(null, Typeface.BOLD);
+        t.setPadding(0, dp(18), 0, dp(6));
         body.addView(t);
     }
 
-    private void appPanel() {
-        LinearLayout body = panel(Gravity.LEFT, "Menu");
-        entry(body, "Open files", () -> {
+    private void entry(LinearLayout body, String name, String value, int color, Runnable action) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(46));
+        TextView t = label(name, 15, color);
+        t.setPadding(0, 0, dp(8), 0);
+        t.setSingleLine();
+        t.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        row.addView(t, weighted());
+        if (value != null) row.addView(label(value, 13, muted));
+        row.setOnClickListener(v -> action.run());
+        body.addView(row);
+    }
+
+    private void choice(LinearLayout body, String name, String[] names, int current, java.util.function.IntConsumer picked) {
+        LinearLayout top = new LinearLayout(this);
+        top.setPadding(0, dp(12), 0, 0);
+        top.addView(label(name, 15, text), weighted());
+        TextView value = label(names[current], 13, muted);
+        top.addView(value);
+        for (int i = 0; i < top.getChildCount(); i++) top.getChildAt(i).setPadding(0, 0, 0, 0);
+        body.addView(top);
+        SeekBar bar = slider(names.length - 1, current);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar s, int at, boolean user) { value.setText(names[at]); }
+            public void onStartTrackingTouch(SeekBar s) {}
+            public void onStopTrackingTouch(SeekBar s) {
+                if (s.getProgress() != current) picked.accept(s.getProgress());
+            }
+        });
+        body.addView(bar);
+    }
+
+    private SeekBar slider(int max, int progress) {
+        SeekBar s = new SeekBar(this);
+        s.setMax(max);
+        s.setProgress(progress);
+        s.setPadding(dp(12), dp(10), dp(12), dp(10));
+        s.getProgressDrawable().setColorFilter(accent, PorterDuff.Mode.SRC_IN);
+        s.getThumb().setColorFilter(accent, PorterDuff.Mode.SRC_IN);
+        return s;
+    }
+
+    private void appPane(LinearLayout body) {
+        section(body, "FILE");
+        entry(body, "Open files", null, text, () -> {
+            closePane();
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
             i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"video/*", "audio/*", "image/*"});
             i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startActivityForResult(i, OPEN_FILES);
         });
-        entry(body, "Open folder", () -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), OPEN_FOLDER));
-        entry(body, "Recent files", this::showRecent);
-        String[] sorts = {"name A–Z", "name Z–A", "type"};
-        int sort = prefs.getInt("sort", 0);
-        entry(body, "Sort: " + sorts[sort], () -> {
-            prefs.edit().putInt("sort", (sort + 1) % 3).apply();
+        entry(body, "Open folder", null, text, () -> {
+            closePane();
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), OPEN_FOLDER);
+        });
+        section(body, "RECENT");
+        List<Item> recent = recent();
+        if (recent.isEmpty()) body.addView(label("Files you open will appear here", 13, muted));
+        for (Item item : recent) entry(body, item.name, null, text, () -> {
+            closeViewer();
+            setList(Collections.singletonList(item));
+            show(0, 0, true);
+        });
+        if (!recent.isEmpty()) entry(body, "Clear history", null, danger, () -> new AlertDialog.Builder(this)
+                .setTitle("Clear history")
+                .setMessage("Remove all recent files from this list? The files are not deleted.")
+                .setPositiveButton("Clear", (d, w) -> {
+                    prefs.edit().remove("recent").apply();
+                    if (pane != null) openPane(Gravity.LEFT);
+                })
+                .setNegativeButton("Cancel", null)
+                .show());
+        section(body, "SETTINGS");
+        choice(body, "Theme", new String[]{"System", "Day", "Night"}, themeMode, at -> {
+            themeMode = at;
+            prefs.edit().putInt("themeMode", at).apply();
+            if (resolveDark(getResources().getConfiguration()) != dark) recreate();
+            else openPane(Gravity.LEFT);
+        });
+        choice(body, "Sort", new String[]{"Name A–Z", "Name Z–A", "Type"}, prefs.getInt("sort", 0), at -> {
+            prefs.edit().putInt("sort", at).apply();
+            Item current = index >= 0 ? items.get(index) : null;
             items.sort(order());
+            if (current != null) index = items.indexOf(current);
             adapter.notifyDataSetChanged();
-            appPanel();
-        });
-        boolean light = prefs.getBoolean("light", false);
-        entry(body, light ? "Dark theme" : "Light theme", () -> {
-            prefs.edit().putBoolean("light", !light).apply();
-            recreate();
         });
     }
 
-    private void filePanel() {
-        if (index < 0) return;
+    private void filePane(LinearLayout body) {
         Item item = items.get(index);
-        LinearLayout body = panel(Gravity.RIGHT, "File");
-        entry(body, "File info", () -> info(item));
-        entry(body, "Share", () -> {
-            Intent send = new Intent(Intent.ACTION_SEND).setType(item.type).putExtra(Intent.EXTRA_STREAM, item.uri);
-            send.setClipData(ClipData.newRawUri(item.name, item.uri));
-            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(Intent.createChooser(send, "Share"));
-        });
-        if (image.getVisibility() == View.VISIBLE) entry(body, "Rotate", () -> {
-            rotation = (rotation + 90) % 360;
-            zoom(1f);
-        });
-        if (item.type.startsWith("image/")) return;
-        entry(body, looping ? "Loop: on" : "Loop: off", () -> {
-            looping = !looping;
-            prefs.edit().putBoolean("loop", looping).apply();
-            if (player != null) player.setLooping(looping);
-            filePanel();
-        });
-        entry(body, "Speed: " + speed + "×", () -> {
-            float[] speeds = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
-            new AlertDialog.Builder(this).setTitle("Playback speed")
-                    .setItems(new String[]{"0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×"}, (d, which) -> {
-                        speed = speeds[which];
-                        prefs.edit().putFloat("speed", speed).apply();
-                        if (prepared && player.isPlaying()) applySpeed();
-                    }).show();
-        });
-        if (!item.type.startsWith("audio/")) return;
-        entry(body, visualOn ? "Visualizer: on" : "Visualizer: off", () -> {
-            if (!visualOn && !allowedToCapture()) {
-                requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 1);
-                return;
-            }
-            visualOn = !visualOn;
-            showVisual(visualOn);
-        });
-        if (visualOn) entry(body, "Style: " + VisualView.STYLES[style], () -> {
-            setStyle((style + 1) % VisualView.STYLES.length);
-            filePanel();
-        });
-    }
-
-    private boolean allowedToCapture() {
-        return checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
-    }
-
-    public void onRequestPermissionsResult(int request, String[] names, int[] results) {
-        if (results.length == 0 || results[0] != PackageManager.PERMISSION_GRANTED) {
-            Toast.makeText(this, "The visualizer needs the record audio permission", Toast.LENGTH_LONG).show();
-            return;
+        TextView name = label(item.name, 16, text);
+        name.setTypeface(null, Typeface.BOLD);
+        name.setPadding(0, dp(4), 0, 0);
+        body.addView(name);
+        if (item.is("video") || item.is("image") && !item.type.startsWith("image/svg")) {
+            section(body, "VIEW");
+            entry(body, "Rotate clockwise", "90° ↻", text, () -> turn(90));
+            entry(body, "Rotate counterclockwise", "90° ↺", text, () -> turn(270));
+            entry(body, "Flip horizontally", flipX ? "On" : "Off", text, () -> {
+                flipX = !flipX;
+                transform();
+                openPane(Gravity.RIGHT);
+            });
+            entry(body, "Flip vertically", flipY ? "On" : "Off", text, () -> {
+                flipY = !flipY;
+                transform();
+                openPane(Gravity.RIGHT);
+            });
         }
-        visualOn = true;
-        if (index >= 0 && items.get(index).type.startsWith("audio/")) showVisual(true);
-    }
-
-    private void showVisual(boolean on) {
-        if (on && visual == null) {
-            visual = new VisualView(this);
-            visual.style = style;
-            stage.addView(visual, 0, new FrameLayout.LayoutParams(-1, -1));
-            if (prepared) startCapture();
-        } else if (!on && visual != null) {
-            stopCapture();
-            stage.removeView(visual);
-            visual = null;
-        }
-        message.setVisibility(on ? View.GONE : View.VISIBLE);
-    }
-
-    private void setStyle(int next) {
-        style = next;
-        prefs.edit().putInt("style", style).apply();
-        if (visual != null) visual.style = style;
-        Toast.makeText(this, VisualView.STYLES[style], Toast.LENGTH_SHORT).show();
-    }
-
-    private void startCapture() {
-        stopCapture();
-        try {
-            capture = new Visualizer(player.getAudioSessionId());
-            capture.setEnabled(false);
-            capture.setCaptureSize(Visualizer.getCaptureSizeRange()[1]);
-            capture.setDataCaptureListener(new Visualizer.OnDataCaptureListener() {
-                public void onWaveFormDataCapture(Visualizer v, byte[] data, int rate) {}
-                public void onFftDataCapture(Visualizer v, byte[] data, int rate) {
-                    if (visual == null) return;
-                    visual.bass = level(data, 1, 12);
-                    visual.mid = level(data, 12, 90);
-                    visual.treble = level(data, 90, 350);
+        if (!item.is("image")) {
+            section(body, "PLAYBACK");
+            entry(body, "Loop", looping ? "On" : "Off", text, () -> {
+                looping = !looping;
+                prefs.edit().putBoolean("loop", looping).apply();
+                if (player != null) player.setLooping(looping);
+                openPane(Gravity.RIGHT);
+            });
+            choice(body, "Speed", new String[]{"0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×"}, speedAt, at -> {
+                speedAt = at;
+                prefs.edit().putInt("speedAt", at).apply();
+                if (prepared && player.isPlaying()) {
+                    applySpeed();
+                    publish();
                 }
-            }, Visualizer.getMaxCaptureRate(), false, true);
-            capture.setEnabled(true);
-        } catch (Exception e) {
-            stopCapture();
-            Toast.makeText(this, "Audio reaction isn’t available on this device", Toast.LENGTH_SHORT).show();
+            });
         }
+        section(body, "DETAILS");
+        entry(body, "File info", null, text, () -> {
+            closePane();
+            info(item);
+        });
     }
 
-    private float level(byte[] data, int from, int to) {
-        float sum = 0;
-        int end = Math.min(to, data.length / 2);
-        for (int i = from; i < end; i++) sum += (float) Math.hypot(data[2 * i], data[2 * i + 1]);
-        return Math.min(1f, sum / Math.max(1, end - from) / 40f);
-    }
-
-    private void stopCapture() {
-        if (capture != null) {
-            capture.release();
-            capture = null;
-        }
-        if (visual != null) visual.bass = visual.mid = visual.treble = 0;
-    }
-
-    private void applySpeed() {
-        try {
-            player.setPlaybackParams(player.getPlaybackParams().setSpeed(speed));
-        } catch (Exception e) {
-            Toast.makeText(this, "This speed isn’t supported", Toast.LENGTH_SHORT).show();
-        }
+    private void turn(int degrees) {
+        rotation = (rotation + degrees) % 360;
+        scale = 1f;
+        transform();
     }
 
     private Comparator<Item> order() {
@@ -860,28 +964,62 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private void remember(Item item) {
         List<String> lines = new ArrayList<>();
         lines.add(item.uri + "\t" + item.type + "\t" + item.name.replaceAll("[\t\n]", " "));
-        for (String line : prefs.getString("recent", "").split("\n")) {
-            if (lines.size() < 20 && !line.isEmpty() && !line.startsWith(item.uri + "\t")) lines.add(line);
+        for (String s : prefs.getString("recent", "").split("\n")) {
+            if (lines.size() < 10 && !s.isEmpty() && !s.startsWith(item.uri + "\t")) lines.add(s);
         }
         prefs.edit().putString("recent", String.join("\n", lines)).apply();
     }
 
-    private void showRecent() {
-        List<Item> recent = new ArrayList<>();
-        for (String line : prefs.getString("recent", "").split("\n")) {
-            String[] part = line.split("\t", 3);
-            if (part.length == 3) recent.add(new Item(Uri.parse(part[0]), part[2], part[1]));
+    private List<Item> recent() {
+        List<Item> out = new ArrayList<>();
+        for (String s : prefs.getString("recent", "").split("\n")) {
+            String[] part = s.split("\t", 3);
+            if (part.length == 3 && out.size() < 10) out.add(new Item(Uri.parse(part[0]), part[2], part[1]));
         }
-        if (recent.isEmpty()) {
-            Toast.makeText(this, "No recent files", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        String[] names = new String[recent.size()];
-        for (int i = 0; i < names.length; i++) names[i] = recent.get(i).name;
-        new AlertDialog.Builder(this).setTitle("Recent files").setItems(names, (d, which) -> {
-            setList(Collections.singletonList(recent.get(which)));
-            show(0, 0, true);
-        }).show();
+        return out;
+    }
+
+    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    private LinearLayout column() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        return l;
+    }
+
+    private LinearLayout bar() {
+        LinearLayout l = new LinearLayout(this);
+        l.setBackgroundColor(surfaceColor);
+        l.setGravity(Gravity.CENTER_VERTICAL);
+        l.setMinimumHeight(dp(56));
+        l.setPadding(dp(4), 0, dp(4), 0);
+        return l;
+    }
+
+    private View divider() {
+        View v = new View(this);
+        v.setBackgroundColor(line);
+        v.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(1)));
+        return v;
+    }
+
+    private LinearLayout.LayoutParams weighted() { return new LinearLayout.LayoutParams(0, -2, 1); }
+
+    private LinearLayout.LayoutParams square(int size) { return new LinearLayout.LayoutParams(dp(size), dp(size)); }
+
+    private TextView label(String value, int size, int color) {
+        TextView t = new TextView(this);
+        t.setText(value);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        t.setPadding(dp(8), dp(4), dp(8), dp(4));
+        return t;
+    }
+
+    private Icon icon(String name, View.OnClickListener click) {
+        Icon i = new Icon(this, name, text);
+        i.setOnClickListener(click);
+        return i;
     }
 
     private void info(Item item) {
@@ -891,7 +1029,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } catch (Exception ignored) {}
         if (image.getDrawable() != null) out.append("\nShown size: ").append(image.getDrawable().getIntrinsicWidth()).append(" × ").append(image.getDrawable().getIntrinsicHeight());
         if (prepared) {
-            out.append("\nDuration: ").append(clock(player.getDuration()));
+            out.append("\nDuration: ").append(clock(player.getDuration(), player.getDuration()));
             if (player.getVideoWidth() > 0) out.append("\nResolution: ").append(player.getVideoWidth()).append(" × ").append(player.getVideoHeight());
         }
         new AlertDialog.Builder(this).setTitle("File info").setMessage(out).setPositiveButton("OK", null).show();
