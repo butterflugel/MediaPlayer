@@ -204,6 +204,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         TextView brand = label("Media Player", 17, text);
         brand.setTypeface(null, Typeface.BOLD);
         header.addView(brand, weighted());
+        TextView version = label("v" + Version.NAME, 12, muted);
+        version.setPadding(dp(8), 0, dp(12), 0);
+        header.addView(version);
         library.addView(header);
         library.addView(divider());
         adapter = new ArrayAdapter<Item>(this, 0, items) {
@@ -249,7 +252,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         image = new ImageView(this);
         cover = new ImageView(this);
         cover.setPadding(dp(24), dp(24), dp(24), dp(24));
-        noArt = new Icon(this, "audio", 0xFF9C6ADE);
+        noArt = new Icon(this, "audio", accent);
         noArt.size = 96;
         svg = new WebView(this);
         svg.getSettings().setBuiltInZoomControls(true);
@@ -882,7 +885,11 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         t.setSingleLine();
         t.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         row.addView(t, weighted());
-        if (value != null) row.addView(label(value, 13, muted));
+        if (value != null) {
+            TextView detail = label(value, 13, muted);
+            detail.setPadding(0, 0, 0, 0);
+            row.addView(detail);
+        }
         row.setOnClickListener(v -> action.run());
         body.addView(row);
         return row;
@@ -891,20 +898,11 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private void choice(LinearLayout body, String name, String[] names, int current, java.util.function.IntConsumer picked) {
         LinearLayout top = new LinearLayout(this);
         top.setPadding(0, dp(12), 0, 0);
-        top.addView(label(name, 15, text), weighted());
-        TextView value = label(names[current], 13, muted);
-        top.addView(value);
-        for (int i = 0; i < top.getChildCount(); i++) top.getChildAt(i).setPadding(0, 0, 0, 0);
+        TextView heading = label(name, 15, text);
+        heading.setPadding(0, 0, 0, 0);
+        top.addView(heading, weighted());
         body.addView(top);
-        SeekBar bar = slider(names.length - 1, current);
-        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar s, int at, boolean user) { value.setText(names[at]); }
-            public void onStartTrackingTouch(SeekBar s) {}
-            public void onStopTrackingTouch(SeekBar s) {
-                if (s.getProgress() != current) picked.accept(s.getProgress());
-            }
-        });
-        body.addView(bar);
+        body.addView(new Steps(this, names, current, accent, line, text, muted, picked), new LinearLayout.LayoutParams(-1, dp(58)));
     }
 
     private SeekBar slider(int max, int progress) {
@@ -934,7 +932,11 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         });
         section(body, "RECENT");
         List<Item> recent = recent();
-        if (recent.isEmpty()) body.addView(label("Files you open will appear here", 13, muted));
+        if (recent.isEmpty()) {
+            TextView none = label("Files you open will appear here", 13, muted);
+            none.setPadding(0, dp(4), 0, dp(4));
+            body.addView(none);
+        }
         for (Item item : recent) entry(body, item.name, null, text, () -> {
             closeViewer();
             setList(Collections.singletonList(item));
@@ -1048,7 +1050,18 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     }
 
     private int tint(Item item) {
-        return item.is("video") ? 0xFFE8590C : item.is("audio") ? 0xFF9C6ADE : 0xFF2F9E44;
+        int dot = item.name.lastIndexOf('.');
+        String format = dot >= 0 ? item.name.substring(dot + 1) : item.type.substring(item.type.indexOf('/') + 1);
+        switch (format.toLowerCase(Locale.US)) {
+            case "jpg": case "jpeg": case "mp4": case "m4v": case "mp3": return 0xFF1C7ED6;
+            case "png": case "mkv": case "wav": return 0xFF2F9E44;
+            case "gif": case "webm": case "ogg": case "oga": return 0xFFE8590C;
+            case "webp": case "3gp": case "m4a": return 0xFF9C36B5;
+            case "heic": case "heif": case "mov": case "flac": return 0xFFE03131;
+            case "svg": case "avi": case "aac": return 0xFFF08C00;
+            case "bmp": case "ts": case "opus": return 0xFF0C8599;
+            default: return 0xFF7F8699;
+        }
     }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -1099,7 +1112,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         try (Cursor c = getContentResolver().query(item.uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
             if (c != null && c.moveToFirst() && !c.isNull(0)) out.append("\nSize: ").append(android.text.format.Formatter.formatFileSize(this, c.getLong(0)));
         } catch (Exception ignored) {}
-        if (image.getDrawable() != null) out.append("\nShown size: ").append(image.getDrawable().getIntrinsicWidth()).append(" × ").append(image.getDrawable().getIntrinsicHeight());
+        if (item.is("image") && !item.type.startsWith("image/svg")) {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            try (InputStream in = getContentResolver().openInputStream(item.uri)) {
+                BitmapFactory.decodeStream(in, null, bounds);
+            } catch (Exception ignored) {}
+            if (bounds.outWidth > 0) out.append("\nResolution: ").append(bounds.outWidth).append(" × ").append(bounds.outHeight);
+        }
         if (prepared) {
             out.append("\nDuration: ").append(clock(player.getDuration(), player.getDuration()));
             if (player.getVideoWidth() > 0) out.append("\nResolution: ").append(player.getVideoWidth()).append(" × ").append(player.getVideoHeight());
@@ -1144,8 +1164,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 case "rotateRight":
             case "rotateLeft":
                 if (name.equals("rotateLeft")) c.scale(-1, 1, 12, 12);
-                p.addArc(4, 4, 20, 20, 0, 300);
-                p.moveTo(13.1f, 5.9f); p.lineTo(16, 5.1f); p.lineTo(15.2f, 2.2f);
+                p.arcTo(3, 3, 21, 21, 0, 270, true);
+                p.cubicTo(14.52f, 3, 16.93f, 4, 18.74f, 5.74f);
+                p.lineTo(21, 8);
+                p.moveTo(21, 3); p.lineTo(21, 8); p.lineTo(16, 8);
                 break;
             case "back":
                     p.moveTo(15, 5); p.lineTo(8, 12); p.lineTo(15, 19);
@@ -1276,6 +1298,102 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
         public IBinder onBind(Intent i) {
             return null;
+        }
+    }
+
+    static class Steps extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final String[] names;
+        private final int accent, track, strong, soft;
+        private final java.util.function.IntConsumer picked;
+        private int saved, shown;
+        private float startX, startY;
+        private boolean dragging;
+
+        Steps(Context c, String[] names, int current, int accent, int track, int strong, int soft, java.util.function.IntConsumer picked) {
+            super(c);
+            this.names = names;
+            this.accent = accent;
+            this.track = track;
+            this.strong = strong;
+            this.soft = soft;
+            this.picked = picked;
+            saved = shown = Math.max(0, Math.min(names.length - 1, current));
+            setContentDescription(names[shown]);
+        }
+
+        private float unit() {
+            return getResources().getDisplayMetrics().density;
+        }
+
+        private float at(int i) {
+            float edge = 10 * unit();
+            return edge + i * (getWidth() - 2 * edge) / (names.length - 1);
+        }
+
+        private void move(float x) {
+            float gap = at(1) - at(0);
+            shown = Math.max(0, Math.min(names.length - 1, Math.round((x - at(0)) / gap)));
+            invalidate();
+        }
+
+        public boolean onTouchEvent(MotionEvent e) {
+            float x = e.getX(), y = e.getY();
+            int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    startX = x;
+                    startY = y;
+                    dragging = false;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (!dragging && Math.abs(x - startX) > slop && Math.abs(x - startX) > Math.abs(y - startY)) {
+                        dragging = true;
+                        getParent().requestDisallowInterceptTouchEvent(true);
+                    }
+                    if (dragging) move(x);
+                    break;
+                case MotionEvent.ACTION_UP:
+                    if (dragging || Math.hypot(x - startX, y - startY) <= slop) {
+                        move(x);
+                        if (shown != saved) {
+                            saved = shown;
+                            setContentDescription(names[shown]);
+                            picked.accept(shown);
+                        }
+                    }
+                    break;
+                case MotionEvent.ACTION_CANCEL:
+                    shown = saved;
+                    invalidate();
+                    break;
+            }
+            return true;
+        }
+
+        protected void onDraw(Canvas c) {
+            float u = unit(), y = 18 * u;
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeWidth(4 * u);
+            paint.setColor(track);
+            c.drawLine(at(0), y, at(names.length - 1), y, paint);
+            paint.setColor(accent);
+            c.drawLine(at(0), y, at(shown), y, paint);
+            for (int i = 0; i < names.length; i++) {
+                paint.setColor(i <= shown ? accent : track);
+                c.drawCircle(at(i), y, 3 * u, paint);
+            }
+            paint.setColor(accent);
+            c.drawCircle(at(shown), y, 9 * u, paint);
+            paint.setTextSize(11 * getResources().getDisplayMetrics().scaledDensity);
+            for (int i = 0; i < names.length; i++) {
+                paint.setColor(i == shown ? strong : soft);
+                paint.setFakeBoldText(i == shown);
+                paint.setTextAlign(i == 0 ? Paint.Align.LEFT : i == names.length - 1 ? Paint.Align.RIGHT : Paint.Align.CENTER);
+                float x = i == 0 ? 0 : i == names.length - 1 ? getWidth() : at(i);
+                c.drawText(names[i], x, 46 * u, paint);
+            }
+            paint.setFakeBoldText(false);
         }
     }
 }
