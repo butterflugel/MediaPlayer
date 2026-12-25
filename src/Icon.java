@@ -12,7 +12,6 @@ public class Icon extends View {
         super(c);
         this.name = name;
         paint.setColor(color);
-        paint.setStrokeWidth(1.8f);
         paint.setStrokeCap(Paint.Cap.ROUND);
         paint.setStrokeJoin(Paint.Join.ROUND);
         setContentDescription(name);
@@ -25,29 +24,60 @@ public class Icon extends View {
     }
 
     protected void onDraw(Canvas c) {
-        float s = Math.min(getWidth(), getHeight()) * 0.55f / 24f;
-        c.translate(getWidth() / 2f - 12 * s, getHeight() / 2f - 12 * s);
-        c.scale(s, s);
+        float size = 22 * getResources().getDisplayMetrics().density;
+        c.translate((getWidth() - size) / 2f, (getHeight() - size) / 2f);
+        c.scale(size / 24f, size / 24f);
+        paint.setStrokeWidth(1.8f);
         paint.setStyle(Paint.Style.STROKE);
+        Path p = new Path();
         switch (name) {
-            case "menu": lines(c, 4,7,20,7, 4,12,20,12, 4,17,20,17); break;
-            case "back": lines(c, 15,5,8,12, 8,12,15,19); break;
-            case "more": for (int y = 5; y <= 19; y += 7) c.drawCircle(12, y, 0.8f, paint); break;
-            case "play": lines(c, 8,5,19,12, 19,12,8,19, 8,19,8,5); break;
-            case "pause": lines(c, 8,5,8,19, 16,5,16,19); break;
-            case "prev": lines(c, 6,5,6,19, 18,5,9,12, 9,12,18,19, 18,19,18,5); break;
-            case "next": lines(c, 18,5,18,19, 6,5,15,12, 15,12,6,19, 6,19,6,5); break;
-            case "volume": lines(c, 4,9,8,9, 8,9,13,5, 13,5,13,19, 13,19,8,15, 8,15,4,15, 4,15,4,9, 17,9,19,12, 19,12,17,15); break;
-            case "video": c.drawRoundRect(3, 6, 17, 18, 2, 2, paint); lines(c, 17,10,21,8, 21,8,21,16, 21,16,17,14); break;
-            case "audio": c.drawCircle(8, 17, 3, paint); lines(c, 11,17,11,5, 11,5,18,7); break;
+            case "panelLeft":
+            case "panelRight":
+                c.drawRoundRect(3, 4, 21, 20, 2.5f, 2.5f, paint);
+                float x = name.equals("panelLeft") ? 9 : 15;
+                c.drawLine(x, 4, x, 20, paint);
+                return;
+            case "back":
+                p.moveTo(15, 5); p.lineTo(8, 12); p.lineTo(15, 19);
+                break;
+            case "play":
+                paint.setStyle(Paint.Style.FILL_AND_STROKE);
+                p.moveTo(8, 5.5f); p.lineTo(19, 12); p.lineTo(8, 18.5f); p.close();
+                break;
+            case "pause":
+                paint.setStrokeWidth(3.2f);
+                p.moveTo(8.5f, 6); p.lineTo(8.5f, 18); p.moveTo(15.5f, 6); p.lineTo(15.5f, 18);
+                break;
+            case "prev":
+            case "next":
+                if (name.equals("prev")) c.scale(-1, 1, 12, 12);
+                paint.setStyle(Paint.Style.FILL_AND_STROKE);
+                p.moveTo(6, 6); p.lineTo(15, 12); p.lineTo(6, 18); p.close();
+                p.moveTo(18, 6); p.lineTo(18, 18);
+                break;
+            case "volume":
+            case "mute":
+                p.moveTo(4, 9); p.lineTo(8, 9); p.lineTo(13, 5); p.lineTo(13, 19); p.lineTo(8, 15); p.lineTo(4, 15); p.close();
+                if (name.equals("mute")) {
+                    p.moveTo(17, 9.5f); p.lineTo(22, 14.5f); p.moveTo(22, 9.5f); p.lineTo(17, 14.5f);
+                } else {
+                    p.moveTo(16.5f, 9); p.quadTo(19, 12, 16.5f, 15); p.moveTo(19, 6.5f); p.quadTo(24, 12, 19, 17.5f);
+                }
+                break;
+            case "video":
+                c.drawRoundRect(3, 6, 16, 18, 2.5f, 2.5f, paint);
+                p.moveTo(16, 10.5f); p.lineTo(21, 8); p.lineTo(21, 16); p.lineTo(16, 13.5f);
+                break;
+            case "audio":
+                c.drawCircle(6.5f, 17.5f, 2.5f, paint);
+                c.drawCircle(17.5f, 15.5f, 2.5f, paint);
+                p.moveTo(9, 17.5f); p.lineTo(9, 6); p.lineTo(20, 4); p.lineTo(20, 15.5f);
+                break;
             default:
-                c.drawRoundRect(3, 4, 21, 20, 2, 2, paint);
-                c.drawCircle(9, 9, 1.5f, paint);
-                lines(c, 5,18,11,13, 11,13,14,16, 14,16,17,12, 17,12,21,16);
+                c.drawRoundRect(3, 4, 21, 20, 2.5f, 2.5f, paint);
+                c.drawCircle(8.5f, 9, 1.5f, paint);
+                p.moveTo(4, 18); p.lineTo(10, 13); p.lineTo(13, 15.5f); p.lineTo(16.5f, 12); p.lineTo(21, 16);
         }
-    }
-
-    private void lines(Canvas c, float... p) {
-        c.drawLines(p, paint);
+        c.drawPath(p, paint);
     }
 }
