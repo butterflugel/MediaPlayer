@@ -59,6 +59,12 @@ final class Icon extends View {
                 p.quadTo(21, 20, 19, 20); p.lineTo(5, 20); p.quadTo(3, 20, 3, 18);
                 p.close();
                 break;
+            case "file":
+                p.moveTo(14, 3); p.lineTo(7, 3); p.quadTo(5, 3, 5, 5); p.lineTo(5, 19);
+                p.quadTo(5, 21, 7, 21); p.lineTo(17, 21); p.quadTo(19, 21, 19, 19);
+                p.lineTo(19, 8); p.close();
+                p.moveTo(14, 3); p.lineTo(14, 8); p.lineTo(19, 8);
+                break;
             case "plus":
                 p.moveTo(12, 5); p.lineTo(12, 19); p.moveTo(5, 12); p.lineTo(19, 12);
                 break;
