@@ -55,7 +55,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private JSONObject pendingResume;
     private int bg, surfaceColor, surfaceSecond, line, text, muted, accent, danger;
     private boolean dark, prepared, playWhenReady, looping, muteOn, seeking, rendered, flipX, flipY;
-    private boolean seekBusy, started, hidden, barsShown = true;
+    private boolean seekBusy, started, hidden, barsShown = true, showHidden;
+    private ClipDrawable nowProgress;
     private int themeMode, resumeAt, generation, resumeToken, rotation, level, speedAt, ticks;
     private int pendingSeek = -1, pendingMode, paneSide;
     private float scale = 1f, lastX, lastY;
@@ -119,6 +120,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         level = prefs.getInt("level", 100);
         muteOn = prefs.getBoolean("mute", false);
         speedAt = Math.max(0, Math.min(SPEEDS.length - 1, prefs.getInt("speedAt", 2)));
+        showHidden = prefs.getBoolean("showHidden", false);
         audio = (AudioManager) getSystemService(AUDIO_SERVICE);
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attributes())
@@ -276,7 +278,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         library = column();
         LinearLayout tools = toolbar();
         tools.addView(button("panelLeft", "Open files panel", v -> openPane(Gravity.LEFT)), tool());
-        tools.addView(button("plus", "Open files", v -> pick(OPEN_FILES)), tool());
+        tools.addView(button("file", "Open files", v -> pick(OPEN_FILES)), tool());
         tools.addView(button("folder", "Open folder", v -> pick(OPEN_FOLDER)), tool());
         tools.addView(button("panelRight", "Open actions panel", v -> openPane(Gravity.RIGHT)), tool());
         library.addView(tools);
@@ -313,6 +315,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             confirm("Remove from tab", "Remove " + row.node.name + " from this tab? Nothing is deleted.", "Remove", () -> {
                 if (playingTab == active && within(row.node, current)) stop();
                 active.roots.remove(row.node);
+                if (active.roots.isEmpty()) number(active);
                 changed();
             });
             return true;
@@ -324,6 +327,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         list.setEmptyView(empty);
 
         nowBar = toolbar();
+        nowProgress = new ClipDrawable(new ColorDrawable((accent & 0x00FFFFFF) | 0x40000000),
+                Gravity.LEFT, ClipDrawable.HORIZONTAL);
+        nowBar.setBackground(new LayerDrawable(new Drawable[]{new ColorDrawable(surfaceSecond), nowProgress}));
         nowTitle = plain("", 14, text);
         nowTitle.setSingleLine();
         nowTitle.setEllipsize(TextUtils.TruncateAt.MIDDLE);
@@ -537,15 +543,28 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     private void flatten(List<Node> nodes, int depth) {
         for (Node node : nodes) {
+            if (concealed(node)) continue;
             rows.add(new Row(node, nodes, depth, null));
             if (!node.folder || !node.expanded) continue;
             if (node.loading) rows.add(new Row(null, null, depth + 1, "Loading…"));
             else if (node.failed) rows.add(new Row(null, null, depth + 1, "Couldn’t read this folder. Tap it twice to retry"));
             else if (node.children != null) {
-                if (node.children.isEmpty()) rows.add(new Row(null, null, depth + 1, "No media or folders"));
+                if (node.children.stream().allMatch(this::concealed)) rows.add(new Row(null, null, depth + 1, "No media or folders"));
                 else flatten(node.children, depth + 1);
             }
         }
+    }
+
+    private boolean concealed(Node node) {
+        return !showHidden && node.tree != null && !node.uri.equals(node.tree) && node.name.startsWith(".");
+    }
+
+    private void number(Tab tab) {
+        Set<Integer> used = new HashSet<>();
+        for (Tab other : tabs) if (other != tab && other.roots.isEmpty()) used.add(other.number);
+        int n = 1;
+        while (used.contains(n)) n++;
+        tab.number = n;
     }
 
     private void changed() {
@@ -569,6 +588,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     private Tab newTab() {
         Tab tab = new Tab();
+        number(tab);
         tabs.add(tab);
         return tab;
     }
@@ -859,6 +879,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         }
         if (tabs.isEmpty()) newTab();
         if (active == null) active = tabs.get(0);
+        for (Tab tab : tabs) if (tab.roots.isEmpty() && tab.number == 0) number(tab);
         return playing;
     }
 
@@ -897,7 +918,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     }
 
     private boolean viewable(Node node) {
-        return !node.folder && !(node.is("image") && (hidden || viewer.getVisibility() != View.VISIBLE));
+        return !node.folder && !concealed(node) && !(node.is("image") && (hidden || viewer.getVisibility() != View.VISIBLE));
     }
 
     private void step(int by) {
@@ -947,7 +968,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         video.setVisibility(node.is("video") ? View.VISIBLE : View.GONE);
         transport.setVisibility(picture ? View.GONE : View.VISIBLE);
         int pictures = 0;
-        for (Node other : folder) if (!other.folder) pictures++;
+        for (Node other : folder) if (!other.folder && !concealed(other)) pictures++;
         imageBar.setVisibility(picture && pictures > 1 ? View.VISIBLE : View.GONE);
         cover.setImageDrawable(null);
         cover.setVisibility(View.GONE);
@@ -1228,6 +1249,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             audio.abandonAudioFocusRequest(focus);
         }
         setPlayIcons("play");
+        if (nowProgress != null) nowProgress.setLevel(0);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
@@ -1269,6 +1291,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private void showTime(int ms, boolean moveThumb) {
         int length = player.getDuration();
         if (moveThumb) seek.setProgress(ms);
+        nowProgress.setLevel(length > 0 ? (int) (Math.min(ms, length) * 10000L / length) : 0);
         elapsed.setText(clock(ms, length));
         total.setText(clock(length, length));
     }
@@ -1480,6 +1503,12 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             for (Tab tab : tabs) Library.sort(tab.roots, order());
             if (playingTab == null && siblings != null && siblings.size() > 1) siblings.sort(order());
             changed();
+        });
+        entry(body, "Hidden files", showHidden ? "On" : "Off", text, () -> {
+            showHidden = !showHidden;
+            prefs.edit().putBoolean("showHidden", showHidden).apply();
+            rebuild();
+            openPane(Gravity.LEFT);
         });
     }
 
