@@ -68,10 +68,10 @@ final class Library {
 
     static final class Tab {
         final List<Node> roots = new ArrayList<>();
-        int scroll;
+        int scroll, number;
 
         String title() {
-            if (roots.isEmpty()) return "New tab";
+            if (roots.isEmpty()) return number > 1 ? "New tab-" + number : "New tab";
             if (roots.size() == 1) return roots.get(0).name;
             return roots.size() + " items";
         }
@@ -82,6 +82,7 @@ final class Library {
             for (Node node : roots) list.put(node.toJson());
             o.put("roots", list);
             o.put("scroll", scroll);
+            o.put("number", number);
             return o;
         }
 
@@ -90,6 +91,7 @@ final class Library {
             JSONArray list = o.getJSONArray("roots");
             for (int i = 0; i < list.length(); i++) tab.roots.add(Node.fromJson(list.getJSONObject(i)));
             tab.scroll = o.optInt("scroll");
+            tab.number = o.optInt("number");
             return tab;
         }
     }
